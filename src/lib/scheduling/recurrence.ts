@@ -3,6 +3,7 @@ import {
   addMonths,
   addWeeks,
   endOfDay,
+  endOfMonth,
   format,
   getDate,
   getDay,
@@ -149,7 +150,10 @@ export function generateRecurrenceDates(
     cursor = addMonths(cursor, interval);
   }
 
-  while (isBefore(endOfDay(cursor), start)) {
+  // invariant: a month is only skipped once ALL of it is before the window. Testing
+  // its 1st instead dropped the month's slot whenever the window started after the
+  // 1st, and the sync then cancelled the overdue row sitting on that slot.
+  while (isBefore(endOfMonth(cursor), start)) {
     cursor = new Date(cursor.getFullYear(), cursor.getMonth() + interval, 1);
   }
 
@@ -228,6 +232,11 @@ export function getStableSequenceIndex(
         count++;
       }
       cursor = addDays(cursor, 1);
+    }
+    // invariant: a SLIDING base done off its weekday still consumed baseIndex. Without
+    // this the next slot reuses the completed row's key and is silently dropped.
+    if (options?.baseDate && !weekdays.includes(getDay(anchor))) {
+      count++;
     }
     return baseIndex + count;
   }

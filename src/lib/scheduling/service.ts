@@ -1,6 +1,7 @@
 import "server-only";
 
-import { addDays, differenceInDays, endOfDay, startOfDay } from "date-fns";
+import type { Prisma } from "@prisma/client";
+import { addDays, addMonths, differenceInDays, endOfDay, startOfDay } from "date-fns";
 import { db } from "@/lib/db";
 import { generateOccurrences } from "@/lib/scheduling/generator";
 import { buildGenerationKey, computeDueDate, computeNextAnchorAfter, getStableSequenceIndex } from "@/lib/scheduling/recurrence";
@@ -17,6 +18,9 @@ import {
   parseNumberArray,
   parseStringArray,
 } from "@/lib/scheduling/mappers";
+
+/** How far past the window we look for the next slot of a long-interval task. */
+const NEXT_SLOT_LOOKAHEAD_MONTHS = 13;
 
 export async function syncHouseholdOccurrences(
   householdId: string,
@@ -117,15 +121,34 @@ export async function syncHouseholdOccurrences(
       ? [...task.occurrences, latestLocked]
       : task.occurrences;
     const existingOccurrences = mapExistingOccurrences(taskOccurrences);
-    const generated = generateOccurrences({
-      template,
-      members,
-      absences,
-      existingOccurrences,
-      rangeStart: start,
-      rangeEnd: end,
-      holidays,
-    });
+    const generate = (rangeEnd: Date) =>
+      generateOccurrences({
+        template,
+        members,
+        absences,
+        existingOccurrences,
+        rangeStart: start,
+        rangeEnd,
+        holidays,
+      });
+    const generated = generate(end);
+
+    // invariant: an active task always has its next slot materialised. A task whose
+    // interval outlasts the window (every 3 months, window of 60 days) otherwise has
+    // no row at all after a completion and vanishes from every view until the window
+    // catches up.
+    const today = startOfDay(new Date());
+    const hasUpcoming = (scheduledDate: Date) => startOfDay(scheduledDate).getTime() >= today.getTime();
+    const hasNextSlot =
+      generated.some((occurrence) => hasUpcoming(occurrence.scheduledDate)) ||
+      task.occurrences.some(
+        (occurrence) =>
+          hasUpcoming(occurrence.scheduledDate) && ["planned", "due", "rescheduled"].includes(occurrence.status),
+      );
+    if (!hasNextSlot) {
+      const nextSlot = generate(addMonths(end, NEXT_SLOT_LOOKAHEAD_MONTHS)).find((occurrence) => occurrence.scheduledDate > end);
+      if (nextSlot) generated.push(nextSlot);
+    }
 
     // A generated sliding key can belong to a stale cancelled row that was
     // scheduled outside the bounded relation query. Load those exact keys so
@@ -279,11 +302,26 @@ export async function syncHouseholdOccurrences(
 
     // NEW: Orphan cancellation - cancel planned/due/overdue occurrences that are no longer generated
     // and haven't been manually modified or completed.
+    // invariant: an overdue row is work nobody did. Falling out of the generated set
+    // is not enough to drop it: it needs a later completion/skip that supersedes it,
+    // a holiday covering it, or an explicit overwrite of the task.
     const generatedKeysArray = Array.from(generatedKeys);
+    const openRowsToCancel: Prisma.TaskOccurrenceWhereInput = options?.forceOverwriteManual
+      ? { status: { in: ["planned", "due", "overdue"] } }
+      : {
+          OR: [
+            { status: { in: ["planned", "due"] } },
+            ...(latestLocked ? [{ status: "overdue" as const, scheduledDate: { lt: latestLocked.scheduledDate } }] : []),
+            ...holidays.map((holiday) => ({
+              status: "overdue" as const,
+              scheduledDate: { gte: startOfDay(holiday.startDate), lte: endOfDay(holiday.endDate) },
+            })),
+          ],
+        };
     await db.taskOccurrence.updateMany({
       where: {
         taskTemplateId: task.id,
-        status: { in: ["planned", "due", "overdue"] },
+        ...openRowsToCancel,
         sourceGenerationKey: { notIn: generatedKeysArray },
         isManuallyModified: false,
         scheduledDate: { gte: start, lte: end },
@@ -318,6 +356,10 @@ export async function realignOverdueRecurrences(householdId: string) {
 
   for (const task of tasks) {
     if (!task.recurrenceRule) continue;
+    // invariant: a SLIDING task continues from its latest completion, not from its
+    // anchor. Rewriting the anchor of one never completed made its overdue row
+    // unreachable: it got cancelled and the task jumped months ahead.
+    if (task.recurrenceRule.mode === "SLIDING") continue;
 
     const latestOverdue = await db.taskOccurrence.findFirst({
       where: { taskTemplateId: task.id, status: "overdue" },

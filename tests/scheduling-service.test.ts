@@ -167,7 +167,7 @@ describe("realignOverdueRecurrences", () => {
     });
   });
 
-  it("repairs a drifted future anchor when no successor row remains", async () => {
+  it("repairs a drifted future anchor of a FIXED task when no successor row remains", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-04T12:00:00Z"));
 
@@ -176,7 +176,7 @@ describe("realignOverdueRecurrences", () => {
       recurrenceRule: {
         id: "rule-overdue",
         type: "every_x_days" as const,
-        mode: "SLIDING" as const,
+        mode: "FIXED" as const,
         interval: 7,
         weekdays: [],
         dayOfMonth: null,
