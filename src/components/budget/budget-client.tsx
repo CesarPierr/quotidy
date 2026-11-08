@@ -108,8 +108,10 @@ const ACTION_MSG: Record<string, string> = {
   "charge.create": "Charge ajoutée.",
   "charge.update": "Charge mise à jour.",
   "charge.delete": "Charge supprimée.",
-  "pocket.plan": "Prévu pour le mois prochain.",
-  "pocket.plan.clear": "Préparation annulée.",
+  "plan.save": "Prévu pour le mois prochain.",
+  "plan.remove": "Retiré du mois prochain.",
+  "plan.revert": "Changement annulé.",
+  "plan.reset": "Mois prochain réinitialisé.",
 };
 
 const PAGE = 20;
@@ -282,7 +284,7 @@ export function BudgetClient({ householdId, initialOverview, savingsBoxes }: Bud
         </h2>
         <p className="mt-1 text-sm text-ink-500">
           {scope === "next"
-            ? "Préparez vos enveloppes — actif au 1er du mois prochain."
+            ? "Revenus, charges et enveloppes tels qu'ils seront le mois prochain — actifs au 1er."
             : "Salaires, charges et dépenses — votre reste en temps réel."}
         </p>
       </header>
@@ -316,12 +318,12 @@ export function BudgetClient({ householdId, initialOverview, savingsBoxes }: Bud
       {scope === "next" ? (
         <BudgetNextMonth
           busy={busy}
+          householdId={householdId}
+          mutate={mutate}
           online={online}
-          onClearPlan={(pocketId) => void mutate({ _action: "pocket.plan.clear", id: pocketId })}
-          onPlan={(pocketId, quota, period) =>
-            void mutate({ _action: "pocket.plan", id: pocketId, quota: String(quota), period })
-          }
           overview={overview}
+          savingsBoxes={savingsBoxes}
+          todayIso={todayIso}
         />
       ) : (
       <>

@@ -7,11 +7,13 @@ vi.mock("@/lib/db", () => ({
     budgetCharge: { findMany: vi.fn() },
     budgetPocket: { findMany: vi.fn(), update: vi.fn() },
     budgetExpense: { findMany: vi.fn() },
+    budgetPlanItem: { findMany: vi.fn(), deleteMany: vi.fn() },
     savingsAutoFillRule: { findMany: vi.fn() },
+    $transaction: vi.fn(),
   },
 }));
 
-import { applyPlannedBudgets, getBudgetOverview, monthKey, normalizePeriod } from "@/lib/budget";
+import { getBudgetOverview, monthKey, normalizePeriod } from "@/lib/budget";
 import { db } from "@/lib/db";
 
 const d = (s: string) => new Date(s);
@@ -43,6 +45,7 @@ beforeEach(() => {
   ] as never);
 
   vi.mocked(db.savingsAutoFillRule.findMany).mockResolvedValue([] as never);
+  vi.mocked(db.budgetPlanItem.findMany).mockResolvedValue([] as never);
 });
 
 describe("normalizePeriod", () => {
@@ -116,17 +119,36 @@ describe("getBudgetOverview", () => {
     expect(o.totals.freeMoney).toBe(2000 - 800 - 650 - 90);
   });
 
-  it("exposes next month's planning context and prepared allocations", async () => {
-    vi.mocked(db.budgetPocket.findMany).mockResolvedValue([
-      { id: "p1", name: "Alimentation", color: "#38735d", period: "monthly", quota: 400, sortOrder: 0, createdAt: d("2026-06-01"), plannedQuota: 450, plannedPeriod: "monthly", plannedFor: "2026-07" },
+  it("exposes next month's budget without touching the current one", async () => {
+    vi.mocked(db.budgetPlanItem.findMany).mockResolvedValue([
+      { id: "r1", kind: "pocket", op: "update", sourceId: "p1", data: { quota: 450 } },
+      { id: "r2", kind: "income", op: "add", sourceId: null, data: { label: "Prime", amount: 100 } },
     ] as never);
+    vi.mocked(db.budgetExpense.findMany).mockResolvedValue([] as never);
 
     const o = await getBudgetOverview("h1", NOW);
     expect(o.next.month).toBe("2026-07");
     expect(o.next.label).toMatch(/juillet/);
-    // Le mois en cours n'est pas écrasé par la préparation.
     expect(o.pockets[0].quota).toBe(400);
-    expect(o.pockets[0].plannedQuota).toBe(450);
+    expect(o.totals.income).toBe(2000);
+    expect(o.next.pockets[0].quota).toBe(450);
+    expect(o.next.pockets[0].state).toBe("updated");
+    expect(o.next.income.map((i) => i.label)).toEqual(["Salaire", "Prime"]);
+    expect(o.next.changes).toBe(2);
+    // Juillet compte 5 blocs de 7 jours : p2 hebdo = 50 × 5 = 250.
+    expect(o.next.totals.left).toBe(2100 - 800 - 450 - 250);
+    expect(o.next.totals.baselineLeft).toBe(2000 - 800 - 400 - 250);
+  });
+
+  it("only counts an auto-versement next month if it is active then", async () => {
+    vi.mocked(db.savingsAutoFillRule.findMany).mockResolvedValue([
+      { boxId: "b1", amount: 50, type: "monthly_simple", interval: 1, weekdays: null, dayOfMonth: 1, startsOn: d("2026-07-10"), endsOn: null, box: { id: "b1", name: "Voiture" } },
+      { boxId: "b2", amount: 70, type: "monthly_simple", interval: 1, weekdays: null, dayOfMonth: 1, startsOn: d("2026-01-01"), endsOn: d("2026-06-30"), box: { id: "b2", name: "Fini" } },
+    ] as never);
+
+    const o = await getBudgetOverview("h1", NOW);
+    expect(o.next.charges.filter((c) => c.isAuto).map((c) => c.label)).toEqual(["Voiture"]);
+    expect(o.next.totals.charges).toBe(850);
   });
 
   it("classifies the month's spending by type for the Analyse panel", async () => {
@@ -219,38 +241,6 @@ describe("getBudgetOverview", () => {
     expect(dup?.duplicateOfAuto).toBe(true);
     // Loyer 800 (counted) + auto 150; the duplicate manual 150 is NOT counted.
     expect(o.totals.charges).toBe(950);
-  });
-});
-
-describe("applyPlannedBudgets", () => {
-  const planned = (plannedFor: string) => [
-    { id: "p1", plannedFor, plannedQuota: 450, plannedPeriod: "weekly" },
-  ] as never;
-
-  it("leaves a plan untouched while its target month is still ahead", async () => {
-    vi.mocked(db.budgetPocket.findMany).mockResolvedValue(planned("2026-07"));
-
-    const applied = await applyPlannedBudgets("h1", NOW); // NOW = juin
-    expect(applied).toBe(0);
-    expect(db.budgetPocket.update).not.toHaveBeenCalled();
-  });
-
-  it("applies the plan once the target month has started, then clears it", async () => {
-    vi.mocked(db.budgetPocket.findMany).mockResolvedValue(planned("2026-07"));
-
-    const applied = await applyPlannedBudgets("h1", new Date("2026-07-01T08:00:00"));
-    expect(applied).toBe(1);
-    expect(db.budgetPocket.update).toHaveBeenCalledWith({
-      where: { id: "p1" },
-      data: { quota: 450, period: "weekly", plannedQuota: null, plannedPeriod: null, plannedFor: null },
-    });
-  });
-
-  it("is idempotent — a consumed plan is no longer returned, so nothing re-applies", async () => {
-    vi.mocked(db.budgetPocket.findMany).mockResolvedValue([] as never);
-
-    expect(await applyPlannedBudgets("h1", new Date("2026-08-01T08:00:00"))).toBe(0);
-    expect(db.budgetPocket.update).not.toHaveBeenCalled();
   });
 });
 

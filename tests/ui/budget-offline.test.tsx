@@ -54,14 +54,22 @@ function makeOverview(): BudgetOverview {
         remaining: 300,
         ratio: 0,
         over: false,
-        plannedQuota: null,
-        plannedPeriod: null,
       },
     ],
     expenses: [],
     refunds: [],
     analysis: { total: 0, byType: [], byWeek: [] },
-    next: { month: "2026-07", label: "juillet 2026", weekCount: 5 },
+    next: {
+      month: "2026-07",
+      label: "juillet 2026",
+      weekCount: 5,
+      income: [],
+      charges: [],
+      pockets: [],
+      expenses: [],
+      changes: 0,
+      totals: { income: 0, charges: 0, pockets: 0, expenses: 0, left: 0, baselineLeft: 0 },
+    },
   };
 }
 

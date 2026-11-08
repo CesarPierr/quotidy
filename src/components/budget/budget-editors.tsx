@@ -34,6 +34,12 @@ function AmountField({ value, onChange, label = "Montant", autoFocus }: { value:
   );
 }
 
+/** Reminds that a form opened from « Mois prochain » leaves the current month alone. */
+function ScopeHint({ children }: { children?: string }) {
+  if (!children) return null;
+  return <p className="rounded-xl bg-sky-600/10 px-3 py-2 text-xs font-semibold text-sky-700">{children}</p>;
+}
+
 function DeleteButton({ onClick, disabled }: { onClick: () => void; disabled: boolean }) {
   return (
     <button
@@ -55,7 +61,9 @@ export function ExpenseEditor({
   pockets,
   defaultPocketId,
   todayIso,
+  defaultDate,
   expense,
+  hint,
   onSubmit,
 }: {
   open: boolean;
@@ -64,6 +72,9 @@ export function ExpenseEditor({
   pockets: SerializedPocket[];
   defaultPocketId?: string;
   todayIso: string;
+  /** Pre-filled date of a new expense; today when omitted. */
+  defaultDate?: string;
+  hint?: string;
   /** Passed when editing an existing expense; omitted to create a new one. */
   expense?: SerializedExpense;
   onSubmit: Submit;
@@ -72,13 +83,14 @@ export function ExpenseEditor({
   const [amount, setAmount] = useState(expense ? String(expense.amount) : "");
   const [pocketId, setPocketId] = useState(expense?.pocketId ?? defaultPocketId ?? "");
   const [label, setLabel] = useState(expense?.label ?? "");
-  const [date, setDate] = useState(expense ? expense.spentAt.slice(0, 10) : todayIso);
+  const [date, setDate] = useState(expense ? expense.spentAt.slice(0, 10) : (defaultDate ?? todayIso));
   const [refundable, setRefundable] = useState(expense?.refundExpected != null);
   const [refundExpected, setRefundExpected] = useState(expense?.refundExpected != null ? String(expense.refundExpected) : "");
 
   return (
     <BottomSheet isOpen={open} onClose={onClose} title={editing ? "Modifier la dépense" : "Nouvelle dépense"}>
       <div className="space-y-3">
+        <ScopeHint>{hint}</ScopeHint>
         {/* Nom d'abord, montant ensuite : saisir le libellé dans le champ montant
             (et inversement) était l'erreur la plus fréquente. */}
         <label className="field-label">
@@ -174,13 +186,15 @@ export function PocketEditor({
   onClose,
   busy,
   entity,
+  hint,
   onSubmit,
   onDelete,
 }: {
   open: boolean;
   onClose: () => void;
   busy: boolean;
-  entity?: SerializedPocket;
+  entity?: Pick<SerializedPocket, "id" | "name" | "icon" | "color" | "period" | "quota">;
+  hint?: string;
   onSubmit: Submit;
   onDelete: Remove;
 }) {
@@ -193,6 +207,7 @@ export function PocketEditor({
   return (
     <BottomSheet isOpen={open} onClose={onClose} title={entity ? "Modifier le poste" : "Nouveau poste"}>
       <div className="space-y-3">
+        <ScopeHint>{hint}</ScopeHint>
         <label className="field-label">
           <span>Nom</span>
           <input autoFocus className="field" maxLength={60} onChange={(e) => setName(e.target.value)} placeholder="Ex. Alimentation" value={name} />
@@ -275,13 +290,15 @@ export function IncomeEditor({
   onClose,
   busy,
   entity,
+  hint,
   onSubmit,
   onDelete,
 }: {
   open: boolean;
   onClose: () => void;
   busy: boolean;
-  entity?: SerializedIncome;
+  entity?: Pick<SerializedIncome, "id" | "label" | "amount">;
+  hint?: string;
   onSubmit: Submit;
   onDelete: Remove;
 }) {
@@ -291,6 +308,7 @@ export function IncomeEditor({
   return (
     <BottomSheet isOpen={open} onClose={onClose} title={entity ? "Modifier le revenu" : "Nouveau revenu"}>
       <div className="space-y-3">
+        <ScopeHint>{hint}</ScopeHint>
         <label className="field-label">
           <span>Libellé</span>
           <input autoFocus className="field" maxLength={80} onChange={(e) => setLabel(e.target.value)} placeholder="Ex. Salaire Alex" value={label} />
@@ -318,6 +336,7 @@ export function ChargeEditor({
   onClose,
   busy,
   entity,
+  hint,
   savingsBoxes,
   onSubmit,
   onDelete,
@@ -325,7 +344,8 @@ export function ChargeEditor({
   open: boolean;
   onClose: () => void;
   busy: boolean;
-  entity?: SerializedCharge;
+  entity?: Pick<SerializedCharge, "id" | "label" | "amount" | "dayOfMonth" | "savingsBoxId">;
+  hint?: string;
   savingsBoxes: { id: string; name: string }[];
   onSubmit: Submit;
   onDelete: Remove;
@@ -338,6 +358,7 @@ export function ChargeEditor({
   return (
     <BottomSheet isOpen={open} onClose={onClose} title={entity ? "Modifier la charge" : "Nouvelle charge fixe"}>
       <div className="space-y-3">
+        <ScopeHint>{hint}</ScopeHint>
         <label className="field-label">
           <span>Libellé</span>
           <input autoFocus className="field" maxLength={80} onChange={(e) => setLabel(e.target.value)} placeholder="Ex. Loyer, Internet…" value={label} />

@@ -195,6 +195,7 @@ model Household {
   budgetCharges          BudgetCharge[]
   budgetPockets          BudgetPocket[]
   budgetExpenses         BudgetExpense[]
+  budgetPlanItems        BudgetPlanItem[]
 
   @@index([createdByUserId])
 }
@@ -931,11 +932,6 @@ model BudgetPocket {
   /// "monthly" | "weekly" — the period the quota resets on.
   period      String   @default("monthly")
   quota       Decimal  @db.Decimal(12, 2)
-  /// Next-month planning: prepared allocation that replaces quota/period once
-  /// the month named by `plannedFor` ("YYYY-MM") starts. Null = nothing planned.
-  plannedQuota  Decimal? @db.Decimal(12, 2)
-  plannedPeriod String?
-  plannedFor    String?
   sortOrder   Int      @default(0)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -944,6 +940,27 @@ model BudgetPocket {
   expenses  BudgetExpense[]
 
   @@index([householdId, sortOrder])
+}
+
+/// One difference between next month's budget and the live one. `op` is "add"
+/// (`data` holds the whole item), "update" (`data` holds the changed fields of
+/// `sourceId`) or "remove". Applied then deleted when `month` ("YYYY-MM") starts.
+model BudgetPlanItem {
+  id          String   @id @default(cuid())
+  householdId String
+  month       String
+  /// "income" | "charge" | "pocket"
+  kind        String
+  op          String
+  sourceId    String?
+  data        Json     @default("{}")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@unique([householdId, month, kind, sourceId])
+  @@index([householdId, month])
 }
 
 model BudgetExpense {

@@ -3,12 +3,13 @@ import { NextResponse } from "next/server";
 import { dataErrorOrRedirect, dataOrRedirect, withHousehold } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
 import { applyPlannedBudgets, getBudgetOverview, monthKey, startOfNextMonth } from "@/lib/budget";
+import { PLAN_KINDS, type PlanKind } from "@/lib/budget-plan";
+import { removePlanItem, resetPlan, revertPlanItem, savePlanItem, type PlanValues } from "@/lib/budget-plan-server";
 import { db } from "@/lib/db";
 import {
   budgetChargeSchema,
   budgetExpenseSchema,
   budgetIncomeSchema,
-  budgetPocketPlanSchema,
   budgetPocketSchema,
   budgetRefundSchema,
 } from "@/lib/validation";
@@ -52,6 +53,44 @@ export const POST = withHousehold<{ id: string }>(async ({ request, params, memb
           ? await db.budgetCharge.count({ where })
           : await db.budgetPocket.count({ where });
     return count;
+  }
+
+  const planMonth = monthKey(startOfNextMonth(new Date()));
+  const parseKind = (value: string | undefined) => PLAN_KINDS.find((kind): kind is PlanKind => kind === value);
+
+  async function parsePlanValues(kind: PlanKind): Promise<PlanValues | null> {
+    if (kind === "income") {
+      const parsed = budgetIncomeSchema.safeParse({ label: str("label"), amount: str("amount") });
+      return parsed.success ? parsed.data : null;
+    }
+    if (kind === "charge") {
+      const parsed = budgetChargeSchema.safeParse({
+        label: str("label"),
+        amount: str("amount"),
+        dayOfMonth: str("dayOfMonth") || undefined,
+        savingsBoxId: str("savingsBoxId") || undefined,
+      });
+      if (!parsed.success) return null;
+      if (parsed.data.savingsBoxId) {
+        const box = await db.savingsBox.findFirst({ where: { id: parsed.data.savingsBoxId, householdId }, select: { id: true } });
+        if (!box) return null;
+      }
+      return {
+        label: parsed.data.label,
+        amount: parsed.data.amount,
+        dayOfMonth: parsed.data.dayOfMonth ?? null,
+        savingsBoxId: parsed.data.savingsBoxId ?? null,
+      };
+    }
+    const parsed = budgetPocketSchema.safeParse({
+      name: str("name"),
+      icon: str("icon"),
+      color: str("color") || undefined,
+      period: str("period") || undefined,
+      quota: str("quota"),
+    });
+    if (!parsed.success) return null;
+    return { name: parsed.data.name, icon: parsed.data.icon || null, color: parsed.data.color, period: parsed.data.period, quota: parsed.data.quota };
   }
 
   switch (action) {
@@ -140,35 +179,6 @@ export const POST = withHousehold<{ id: string }>(async ({ request, params, memb
       await db.budgetPocket.deleteMany({ where: { id, householdId } });
       return ok();
     }
-    // Prepare next month without touching the current allocation. The plan is
-    // stamped with the month it targets and applied by applyPlannedBudgets.
-    case "pocket.plan": {
-      if (!id) return fail("Identifiant manquant.");
-      const parsed = budgetPocketPlanSchema.safeParse({
-        quota: str("quota"),
-        period: str("period") || undefined,
-      });
-      if (!parsed.success) return fail("Allocation invalide.");
-      const res = await db.budgetPocket.updateMany({
-        where: { id, householdId },
-        data: {
-          plannedQuota: parsed.data.quota,
-          plannedPeriod: parsed.data.period ?? null,
-          plannedFor: monthKey(startOfNextMonth(new Date())),
-        },
-      });
-      if (res.count === 0) return fail("Poste introuvable.");
-      return ok();
-    }
-    case "pocket.plan.clear": {
-      if (!id) return fail("Identifiant manquant.");
-      await db.budgetPocket.updateMany({
-        where: { id, householdId },
-        data: { plannedQuota: null, plannedPeriod: null, plannedFor: null },
-      });
-      return ok();
-    }
-
     // ── Dépenses ─────────────────────────────────────────────────────────────
     case "expense.create": {
       const parsed = budgetExpenseSchema.safeParse({
@@ -245,6 +255,34 @@ export const POST = withHousehold<{ id: string }>(async ({ request, params, memb
     case "expense.delete": {
       if (!id) return fail("Identifiant manquant.");
       await db.budgetExpense.deleteMany({ where: { id, householdId } });
+      return ok();
+    }
+
+    // ── Mois prochain ─────────────────────────────────────────────────────────
+    // Same fields as the live editors, but written to the plan: the current month
+    // is untouched and the differences go live when the target month starts.
+    case "plan.save": {
+      const kind = parseKind(str("kind"));
+      if (!kind) return fail("Type invalide.");
+      const values = await parsePlanValues(kind);
+      if (!values) return fail("Valeurs invalides.");
+      if (!(await savePlanItem({ householdId, month: planMonth, kind, id, values }))) return fail("Élément introuvable.");
+      return ok();
+    }
+    case "plan.remove": {
+      const kind = parseKind(str("kind"));
+      if (!kind || !id) return fail("Élément invalide.");
+      if (!(await removePlanItem({ householdId, month: planMonth, kind, id }))) return fail("Élément introuvable.");
+      return ok();
+    }
+    case "plan.revert": {
+      const kind = parseKind(str("kind"));
+      if (!kind || !id) return fail("Élément invalide.");
+      await revertPlanItem({ householdId, month: planMonth, kind, id });
+      return ok();
+    }
+    case "plan.reset": {
+      await resetPlan({ householdId, month: planMonth });
       return ok();
     }
 

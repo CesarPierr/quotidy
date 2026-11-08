@@ -4,57 +4,21 @@ import { Prisma } from "@prisma/client";
 import { addDays, endOfDay, endOfMonth, format, startOfDay, startOfMonth } from "date-fns";
 import { fr } from "date-fns/locale";
 
+import {
+  buildNextMonthPlan,
+  monthKey,
+  normalizePeriod,
+  startOfNextMonth,
+  type BudgetPeriod,
+  type NextMonthPlan,
+} from "@/lib/budget-plan";
 import { db } from "@/lib/db";
 
-export type BudgetPeriod = "monthly" | "weekly";
-
-export function normalizePeriod(value: string | null | undefined): BudgetPeriod {
-  return value === "weekly" ? "weekly" : "monthly";
-}
+export type { BudgetPeriod } from "@/lib/budget-plan";
+export { monthKey, normalizePeriod, startOfNextMonth } from "@/lib/budget-plan";
+export { applyPlannedBudgets } from "@/lib/budget-plan-server";
 
 const dec = (d: Prisma.Decimal | null | undefined): number => (d ? Number(d) : 0);
-
-/** "YYYY-MM" key used to stamp a prepared allocation with the month it applies to. */
-export function monthKey(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-}
-
-/** The month after `date`, as a Date on its 1st (safe across year boundaries). */
-export function startOfNextMonth(date: Date): Date {
-  return new Date(date.getFullYear(), date.getMonth() + 1, 1);
-}
-
-/**
- * Apply every prepared allocation whose target month has started: the planned
- * quota/period replace the live ones and the planned fields are cleared. Runs
- * before reading the overview, so "effective au prochain reset" needs no cron.
- * Idempotent — a plan is consumed once.
- */
-export async function applyPlannedBudgets(householdId: string, now: Date = new Date()): Promise<number> {
-  const currentKey = monthKey(now);
-  const planned = await db.budgetPocket.findMany({
-    where: { householdId, NOT: { plannedFor: null } },
-    select: { id: true, plannedFor: true, plannedQuota: true, plannedPeriod: true },
-  });
-
-  let applied = 0;
-  for (const p of planned) {
-    // Not due yet (target month still ahead) — leave it prepared.
-    if (!p.plannedFor || p.plannedFor > currentKey) continue;
-    await db.budgetPocket.update({
-      where: { id: p.id },
-      data: {
-        ...(p.plannedQuota == null ? {} : { quota: p.plannedQuota }),
-        ...(p.plannedPeriod ? { period: normalizePeriod(p.plannedPeriod) } : {}),
-        plannedQuota: null,
-        plannedPeriod: null,
-        plannedFor: null,
-      },
-    });
-    applied += 1;
-  }
-  return applied;
-}
 
 export type SerializedIncome = {
   id: string;
@@ -94,9 +58,6 @@ export type SerializedPocket = {
   /** 0..1+ — share of quota consumed (can exceed 1 when over budget). */
   ratio: number;
   over: boolean;
-  /** Prepared allocation for next month (null = nothing planned yet). */
-  plannedQuota: number | null;
-  plannedPeriod: BudgetPeriod | null;
 };
 
 export type SerializedExpense = {
@@ -165,14 +126,16 @@ export type BudgetOverview = {
   refunds: SerializedExpense[];
   /** Month spending classified by type, for the Analyse panel. */
   analysis: BudgetAnalysis;
-  /** Context for the « Mois prochain » planning view. */
-  next: {
-    /** ISO `YYYY-MM` of next month — the month a prepared allocation targets. */
+  /** The « Mois prochain » view: the budget as it will be once the plan applies. */
+  next: NextMonthPlan & {
+    /** ISO `YYYY-MM` of next month — the month the plan targets. */
     month: string;
     /** « septembre 2026 » style label. */
     label: string;
     /** In-month 7-day blocks (a weekly quota × this = its monthly equivalent). */
     weekCount: number;
+    /** Real expenses already dated next month, soonest first. */
+    expenses: SerializedExpense[];
   };
 };
 
@@ -227,7 +190,11 @@ export async function getBudgetOverview(householdId: string, now: Date = new Dat
   const weekEndRaw = endOfDay(addDays(weekStart, 6));
   const weekEnd = weekEndRaw > monthEnd ? monthEnd : weekEndRaw;
 
-  const [income, charges, pockets, monthExpenses, refundRows, autoFillRules] = await Promise.all([
+  const nextMonthStart = startOfNextMonth(now);
+  const nextMonthEnd = endOfMonth(nextMonthStart);
+  const nextKey = monthKey(nextMonthStart);
+
+  const [income, charges, pockets, monthExpenses, refundRows, autoFillRules, planRows, nextExpenseRows] = await Promise.all([
     db.budgetIncome.findMany({ where: { householdId }, orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }] }),
     db.budgetCharge.findMany({
       where: { householdId },
@@ -248,6 +215,12 @@ export async function getBudgetOverview(householdId: string, now: Date = new Dat
     db.savingsAutoFillRule.findMany({
       where: { isPaused: false, box: { householdId, isArchived: false } },
       include: { box: { select: { id: true, name: true } } },
+    }),
+    db.budgetPlanItem.findMany({ where: { householdId, month: nextKey }, orderBy: { createdAt: "asc" } }),
+    db.budgetExpense.findMany({
+      where: { householdId, spentAt: { gte: nextMonthStart, lte: nextMonthEnd } },
+      include: { pocket: { select: { name: true, color: true } }, createdByMember: { select: { displayName: true } } },
+      orderBy: { spentAt: "asc" },
     }),
   ]);
 
@@ -375,8 +348,6 @@ export async function getBudgetOverview(householdId: string, now: Date = new Dat
       remaining: quota - spent,
       ratio: quota > 0 ? spent / quota : spent > 0 ? 1 : 0,
       over: spent > quota,
-      plannedQuota: p.plannedQuota == null ? null : dec(p.plannedQuota),
-      plannedPeriod: p.plannedPeriod ? normalizePeriod(p.plannedPeriod) : null,
     };
   });
 
@@ -395,7 +366,18 @@ export async function getBudgetOverview(householdId: string, now: Date = new Dat
 
   const weekLabel = `${format(weekStart, "d", { locale: fr })} – ${format(weekEnd, "d MMM", { locale: fr })}`;
 
-  const nextMonthStart = startOfNextMonth(now);
+  const nextWeekCount = Math.ceil(nextMonthEnd.getDate() / 7);
+  const nextPlan = buildNextMonthPlan({
+    income: income.map((i) => ({ id: i.id, label: i.label, amount: dec(i.amount) })),
+    charges: charges.map((c) => ({ id: c.id, label: c.label, amount: dec(c.amount), dayOfMonth: c.dayOfMonth, savingsBoxId: c.savingsBoxId })),
+    pockets: pockets.map((p) => ({ id: p.id, name: p.name, icon: p.icon, color: p.color, period: normalizePeriod(p.period), quota: dec(p.quota) })),
+    rows: planRows,
+    autoCharges: autoFillRules
+      .filter((r) => r.startsOn <= nextMonthEnd && (r.endsOn == null || r.endsOn >= nextMonthStart))
+      .map((r) => ({ id: `auto-${r.boxId}`, label: r.box.name, amount: monthlyEquivalent(r), dayOfMonth: r.dayOfMonth, savingsBoxId: r.boxId })),
+    expenses: nextExpenseRows.map((e) => ({ pocketId: e.pocketId, net: net(e) })),
+    weekCount: nextWeekCount,
+  });
 
   return {
     month: monthKey(monthStart),
@@ -419,9 +401,11 @@ export async function getBudgetOverview(householdId: string, now: Date = new Dat
     refunds: pendingRefunds.slice(0, 50).map(serializeExpense),
     analysis: { total: totalMonthExpenses, byType, byWeek },
     next: {
-      month: monthKey(nextMonthStart),
+      ...nextPlan,
+      month: nextKey,
       label: format(nextMonthStart, "MMMM yyyy", { locale: fr }),
-      weekCount: Math.ceil(endOfMonth(nextMonthStart).getDate() / 7),
+      weekCount: nextWeekCount,
+      expenses: nextExpenseRows.map(serializeExpense),
     },
   };
 }
